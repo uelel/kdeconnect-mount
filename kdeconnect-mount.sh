@@ -1,8 +1,75 @@
 #!/bin/bash
 
-ANDROID_USER="kdeconnect"
-ANDROID_DIR="/storage/emulated/0"
-SSH_KEY="$HOME/.config/kdeconnect/privateKey.pem"
+# ANDROID_USER is the SFTP user name the KDE Connect app on the phone accepts
+ANDROID_USER="${ANDROID_USER:-kdeconnect}"
+# ANDROID_DIR is the directory on the phone to mount (internal shared storage)
+ANDROID_DIR="${ANDROID_DIR:-/storage/emulated/0}"
+# SSH_KEY is the KDE Connect private key used to authenticate to the phone
+SSH_KEY="${SSH_KEY:-$HOME/.config/kdeconnect/privateKey.pem}"
+# ALLOW_OTHER=1 lets other users (including root, e.g. a sudo backup script) access the mount
+ALLOW_OTHER="${ALLOW_OTHER:-0}"
+# DBUS_TOOL forces a D-Bus client (busctl, gdbus, dbus-send, qdbus6, qdbus); empty means auto-detect
+DBUS_TOOL="${DBUS_TOOL:-}"
+
+# Pick an available D-Bus client unless DBUS_TOOL is set
+if [ -z "$DBUS_TOOL" ]; then
+  for tool in busctl gdbus dbus-send qdbus6 qdbus; do
+    if command -v "$tool" &> /dev/null; then
+      DBUS_TOOL="$tool"
+      break
+    fi
+  done
+fi
+if [ -z "$DBUS_TOOL" ]; then
+  echo "Error: No D-Bus client found (need one of: busctl, gdbus, dbus-send, qdbus6, qdbus)." >&2
+  exit 1
+fi
+
+# Pick an available FUSE unmount utility (fusermount3 for FUSE 3, fusermount for FUSE 2)
+for tool in fusermount3 fusermount; do
+  if command -v "$tool" &> /dev/null; then
+    FUSERMOUNT="$tool"
+    break
+  fi
+done
+if [ -z "$FUSERMOUNT" ]; then
+  echo "Error: No FUSE unmount utility found (need fusermount3 or fusermount)." >&2
+  exit 1
+fi
+
+# Function to call a D-Bus method with the selected client
+# Usage: dbus_call <service> <path> <interface> <method> [string_arg]
+dbus_call() {
+  local svc="$1" path="$2" iface="$3" method="$4"
+  shift 4
+  local args=()
+  case "$DBUS_TOOL" in
+    busctl)
+      [ "$#" -gt 0 ] && args=(s "$1")
+      busctl --user call "$svc" "$path" "$iface" "$method" "${args[@]}"
+      ;;
+    gdbus)
+      [ "$#" -gt 0 ] && args=("'$1'")
+      gdbus call --session --dest "$svc" --object-path "$path" --method "$iface.$method" "${args[@]}"
+      ;;
+    dbus-send)
+      [ "$#" -gt 0 ] && args=("string:$1")
+      dbus-send --session --print-reply --dest="$svc" "$path" "$iface.$method" "${args[@]}"
+      ;;
+    qdbus6|qdbus)
+      "$DBUS_TOOL" "$svc" "$path" "$iface.$method" "$@"
+      ;;
+    *)
+      echo "Error: Unsupported D-Bus client '$DBUS_TOOL'." >&2
+      return 1
+      ;;
+  esac
+}
+
+# Function to check if a service is running on the session bus
+dbus_has_service() {
+  dbus_call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner "$1" 2> /dev/null | grep -qw true
+}
 
 # Function to show usage
 usage() {
@@ -13,7 +80,7 @@ usage() {
 }
 
 # Check if required utilities are installed
-for cmd in kdeconnect-cli sshfs qdbus mount ss fusermount mountpoint; do
+for cmd in kdeconnect-cli sshfs "$DBUS_TOOL" mount ss mountpoint; do
   if ! command -v "$cmd" &> /dev/null; then
     echo "Error: Required utility '$cmd' is not installed or not available in PATH." >&2
     exit 1
@@ -68,7 +135,7 @@ if $UNMOUNT; then
     exit 1
   fi
 
-  fusermount -u "$MOUNT_PATH"
+  "$FUSERMOUNT" -u "$MOUNT_PATH"
 
   if [ $? -ne 0 ]; then
     echo "Error: Failed to unmount '$MOUNT_PATH'." >&2
@@ -101,7 +168,7 @@ if [ -n "$DEVICE_NAME" ]; then
   while IFS= read -r line; do
     if [[ "$line" =~ ^- ]]; then
       # Extract device name and ID using regex
-      if [[ "$line" =~ -[[:space:]](.+):[[:space:]]([a-z0-9_]+)[[:space:]]\(.*\) ]]; then
+      if [[ "$line" =~ ^-[[:space:]](.+):[[:space:]]([a-z0-9_]+)([[:space:]]|$) ]]; then
         extracted_name="${BASH_REMATCH[1]}"
         extracted_id="${BASH_REMATCH[2]}"
         if [[ "$extracted_name" == "$DEVICE_NAME" ]]; then
@@ -126,20 +193,23 @@ if mountpoint -q "$MOUNT_PATH"; then
     exit 0
 fi
 
-# Check if qdbus is available
-if ! command -v qdbus &> /dev/null; then
-  echo "Error: qdbus is not installed or not available in PATH." >&2
-  exit 1
+# Check if allow_other is permitted for non-root users
+if [ "$ALLOW_OTHER" = "1" ] && [ "$(id -u)" -ne 0 ]; then
+  if ! grep -q '^[[:space:]]*user_allow_other' /etc/fuse.conf 2> /dev/null; then
+    echo "Error: ALLOW_OTHER=1 requires 'user_allow_other' to be enabled in /etc/fuse.conf." >&2
+    exit 1
+  fi
 fi
+
 # Check if kdeconnect service is available
-if ! qdbus org.kde.kdeconnect &> /dev/null; then
+if ! dbus_has_service org.kde.kdeconnect; then
   echo "Error: kdeconnect service is not running or not available." >&2
   exit 1
 fi
 
 # Activate SFTP service for the given device ID
-echo "Activating SFTP service for device ID: $DEVICE_ID"
-qdbus org.kde.kdeconnect "/modules/kdeconnect/devices/$DEVICE_ID/sftp" org.kde.kdeconnect.device.sftp.mount
+echo "Activating SFTP service for device ID: $DEVICE_ID (via $DBUS_TOOL)"
+dbus_call org.kde.kdeconnect "/modules/kdeconnect/devices/$DEVICE_ID/sftp" org.kde.kdeconnect.device.sftp mount > /dev/null
 if [ $? -ne 0 ]; then
   echo "Error: Failed to activate SFTP service for device $DEVICE_ID." >&2
   exit 1
@@ -162,8 +232,14 @@ if [[ -z "$ANDROID_PORT" ]]; then
   exit 1
 fi
 
+# Build sshfs mount options
+SSHFS_OPTS="rw,nosuid,nodev,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,identityfile=$SSH_KEY,port=$ANDROID_PORT,uid=$(id -u),gid=$(id -g)"
+if [ "$ALLOW_OTHER" = "1" ]; then
+  SSHFS_OPTS="$SSHFS_OPTS,allow_other"
+fi
+
 echo "Mounting the Android device at $MOUNT_PATH"
-sshfs -o rw,nosuid,nodev,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,identityfile="$SSH_KEY",port="$ANDROID_PORT",uid=$(id -u),gid=$(id -g),allow_other "$ANDROID_USER@$ANDROID_HOST:$ANDROID_DIR" "$MOUNT_PATH"
+sshfs -o "$SSHFS_OPTS" "$ANDROID_USER@$ANDROID_HOST:$ANDROID_DIR" "$MOUNT_PATH"
 
 # Check if the mount was successful
 if [ $? -ne 0 ]; then
